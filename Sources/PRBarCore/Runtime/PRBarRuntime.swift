@@ -32,6 +32,21 @@ final class PRBarRuntime {
     /// twice. Polling, the UI and manual actions keep working either way.
     var ownsAutomation: Bool
 
+    /// Serve only the reviews clients ask for. Nothing else joins their
+    /// batch, so the batch debounce would only hold each post back.
+    func serveOnDemand() {
+        ownsAutomation = false
+        queue.batchDebounce = 0
+    }
+
+    /// Take over automation from an on-demand start: reviews arrive from
+    /// the inbox again, so batch them as a server that owned it from the
+    /// start does.
+    func adoptAutomation() {
+        ownsAutomation = true
+        queue.batchDebounce = ReviewQueueWorker.defaultBatchDebounce
+    }
+
     /// What happened, for anyone outside the runtime that needs to follow
     /// along (the API server, `watch`'s log). The service hooks themselves
     /// are single closures owned by `wire()`; observing here never

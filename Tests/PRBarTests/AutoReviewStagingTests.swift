@@ -429,6 +429,112 @@ final class AutoReviewStagingTests: XCTestCase {
         XCTAssertTrue(queued.isEmpty)
     }
 
+    // MARK: - batch timing
+
+    /// A review still running must not hold a staged post back: if its
+    /// verdict ends up posting nothing, nothing would re-arm the batch.
+    func testBatchFiresWhileAnotherReviewIsStillRunning() async throws {
+        let worker = makeWorker(
+            provider: HangingProvider(hangingOn: "PR_2"),
+            config: config(approve: enabledApprove())
+        )
+        worker.undoWindow = 0
+        worker.batchDebounce = 0.05
+        var posted: [String] = []
+        worker.enqueueAutoReview = { pr, _, _, _, _, _, _ in posted.append(pr.nodeId) }
+
+        worker.enqueue(makePR())
+        worker.enqueue(makePR(nodeId: "PR_2", number: 2))
+        try await waitUntil { posted == ["PR_1"] }
+
+        XCTAssertEqual(worker.reviews["PR_2"]?.status.isInFlight, true)
+        XCTAssertFalse(worker.batchUndoActive)
+    }
+
+    /// A push while a post waits in the batch starts a review of the new
+    /// commit. The staged post is a verdict on the old one and must not go
+    /// out while the new review runs, or it approves code nobody reviewed.
+    func testANewCommitDropsThePostStagedForTheOldOne() async throws {
+        let worker = makeWorker(
+            provider: StubProvider(verdict: .approve, summary: "fine", cost: 0.01),
+            config: config(approve: enabledApprove())
+        )
+        worker.undoWindow = 0
+        worker.batchDebounce = 60
+        var posted: [String] = []
+        worker.enqueueAutoReview = { pr, _, _, _, _, _, _ in posted.append(pr.headSha) }
+
+        worker.enqueue(makePR())
+        try await waitForStaged(worker)
+        worker.provider = HangingProvider(hangingOn: "PR_1")
+        worker.enqueue(makePR(headSha: "def456"))
+        XCTAssertEqual(worker.reviews["PR_1"]?.status.isInFlight, true)
+
+        worker.fireAutoReviewBatchNow()
+        XCTAssertEqual(posted, [], "posted the old commit's verdict while the new commit was under review")
+        XCTAssertNil(worker.pendingAutoActions["PR_1"])
+    }
+
+    /// Each staged post pushes the batch back by the debounce, so posts
+    /// staged close together leave as one batch.
+    func testStagingAnotherPostRestartsTheDebounce() async throws {
+        let worker = makeWorker(
+            provider: StubProvider(verdict: .approve, summary: "fine", cost: 0.01),
+            config: config(approve: enabledApprove())
+        )
+        worker.undoWindow = 0
+        worker.batchDebounce = 60
+        worker.enqueue(makePR())
+        try await waitForStaged(worker)
+        let first = try XCTUnwrap(worker.batchUndoDeadline)
+
+        try await Task.sleep(for: .milliseconds(50))
+        worker.enqueue(makePR(nodeId: "PR_2", number: 2))
+        try await waitUntil { worker.pendingAutoActions["PR_2"] != nil }
+        let second = try XCTUnwrap(worker.batchUndoDeadline)
+
+        XCTAssertGreaterThan(second, first)
+        XCTAssertEqual(worker.pendingAutoActions.count, 2)
+    }
+
+    /// The debounce never pushes the batch past `batchMaxWait` from its
+    /// first post.
+    func testDebounceIsCappedByMaxWait() async throws {
+        let worker = makeWorker(
+            provider: StubProvider(verdict: .approve, summary: "fine", cost: 0.01),
+            config: config(approve: enabledApprove())
+        )
+        worker.undoWindow = 0
+        worker.batchDebounce = 60
+        worker.batchMaxWait = 0.2
+        var posted: [String] = []
+        worker.enqueueAutoReview = { pr, _, _, _, _, _, _ in posted.append(pr.nodeId) }
+
+        let start = Date()
+        worker.enqueue(makePR())
+        try await waitForStaged(worker)
+        try await waitUntil { posted == ["PR_1"] }
+
+        XCTAssertLessThan(Date().timeIntervalSince(start), 2, "fired at the cap, not after the 60s debounce")
+    }
+
+    /// Every post gets its full undo window, even when the cap is nearer.
+    func testUndoWindowOutlastsTheCap() async throws {
+        let worker = makeWorker(
+            provider: StubProvider(verdict: .approve, summary: "fine", cost: 0.01),
+            config: config(approve: enabledApprove())
+        )
+        worker.undoWindow = 30
+        worker.batchDebounce = 0
+        worker.batchMaxWait = 0
+        let before = Date()
+        worker.enqueue(makePR())
+        try await waitForStaged(worker)
+
+        let deadline = try XCTUnwrap(worker.batchUndoDeadline)
+        XCTAssertGreaterThanOrEqual(deadline.timeIntervalSince(before), 30)
+    }
+
     private func enabledApprove() -> AutoApproveConfig {
         AutoApproveConfig(enabled: true, minConfidence: 0.85, maxAdditions: 0)
     }
@@ -460,12 +566,12 @@ final class AutoReviewStagingTests: XCTestCase {
         return w
     }
 
-    private func makePR() -> InboxPR {
+    private func makePR(nodeId: String = "PR_1", number: Int = 1, headSha: String = "abc123") -> InboxPR {
         InboxPR(
-            nodeId: "PR_1", owner: "o", repo: "r", number: 1,
-            title: "t", body: "", url: URL(string: "https://github.com/o/r/pull/1")!,
+            nodeId: nodeId, owner: "o", repo: "r", number: number,
+            title: "t", body: "", url: URL(string: "https://github.com/o/r/pull/\(number)")!,
             author: "a", headRef: "h", baseRef: "main",
-            headSha: "abc123", isDraft: false,
+            headSha: headSha, isDraft: false,
             role: .reviewRequested,
             mergeable: "MERGEABLE", mergeStateStatus: "BLOCKED", reviewDecision: nil,
             checkRollupState: "EMPTY",
@@ -500,4 +606,29 @@ private final class FetchCounter: @unchecked Sendable {
     private var value = 0
     func bump() { lock.lock(); value += 1; lock.unlock() }
     var count: Int { lock.lock(); defer { lock.unlock() }; return value }
+}
+
+/// Approves every PR at once except one, whose review runs until cancelled.
+private final class HangingProvider: ReviewProvider, @unchecked Sendable {
+    let hangingOn: String
+    init(hangingOn: String) { self.hangingOn = hangingOn }
+
+    var id: String { "stub" }
+    var displayName: String { "Stub" }
+    func availability() async -> ProviderAvailability { .ready }
+
+    func review(
+        bundle: PromptBundle,
+        options: ProviderOptions,
+        onProgress: (@Sendable (ReviewProgress) -> Void)?
+    ) async throws -> ProviderResult {
+        if bundle.prNodeId == hangingOn {
+            try await Task.sleep(for: .seconds(3600))
+        }
+        return ProviderResult(
+            verdict: .approve, confidence: 0.9, summaryMarkdown: "fine",
+            annotations: [], costUsd: 0.01, toolCallCount: 0, toolNamesUsed: [],
+            rawJson: Data()
+        )
+    }
 }

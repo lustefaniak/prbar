@@ -80,6 +80,32 @@ final class CLIPostPathTests: XCTestCase {
         XCTAssertEqual(done, "done", "the runner returned while the post was still in flight")
     }
 
+    /// A one-shot run is the only review in its batch, so it must not sit
+    /// out the worker's batch debounce before posting and exiting.
+    func testStandalonePostSkipsTheBatchDebounce() async {
+        let posted = Recorder()
+        var config = PRBarConfig()
+        config.defaults.autoApprove = Self.permissiveApprove
+
+        var runner = Runner(
+            config: config,
+            diffFetcher: { _, _, _ in postPathDiff },
+            reviewThreadFetcher: { _, _, _ in
+                ReviewThreadPage(threads: [], viewerLogin: "me", headRefOid: "abc1234")
+            }
+        )
+        runner.provider = StubReviewProvider()
+        runner.reviewPoster = { _, _, body, _ in await posted.set(body) }
+
+        let start = ContinuousClock.now
+        _ = await runner.review(pr: Self.pr(), force: true, providerOverride: nil)
+        let elapsed = ContinuousClock.now - start
+
+        let body = await posted.value
+        XCTAssertNotNil(body, "the run should have posted")
+        XCTAssertLessThan(elapsed, .seconds(10), "the standalone post waited for the batch debounce")
+    }
+
 
     /// Every gate wide open, so the test exercises the *post* rather than
     /// re-testing `AutoReviewPolicy`.

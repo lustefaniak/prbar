@@ -25,6 +25,7 @@ final class ClientReviewTests: XCTestCase {
             try config.write(to: dir.appendingPathComponent("prbar.yaml"), atomically: true, encoding: .utf8)
         }
         let runtime = RuntimeFixtures.make(dir, ownsAutomation: false, prs: [], github: [pr])
+        runtime.serveOnDemand()
         runtime.queue.providerLookup = { _ in StubReviewProvider() }
         runtime.queue.undoWindow = 0
         let server = APIServer(runtime: runtime, holder: "test", build: "dev")
@@ -103,6 +104,21 @@ final class ClientReviewTests: XCTestCase {
         XCTAssertEqual(out.reviews.first?.posted, true)
     }
 
+    /// A one-off review is the only one in its batch, so the client must
+    /// not sit out the batch debounce before its terminal event.
+    func testAnOnDemandPostSkipsTheBatchDebounce() async throws {
+        let (runtime, _) = try startServer(config: "defaults:\n  autoApprove:\n    enabled: true\n")
+        runtime.repoConfigs.reloadIfChanged()
+        let posted = PostedHeads()
+        runtime.actionQueue.reviewExecutor = { pr, _, _, _ in await posted.record(pr.headSha) }
+        let start = ContinuousClock.now
+        _ = try await review(["--review-json", "-", "o/r#1"])
+        let elapsed = ContinuousClock.now - start
+        let heads = await posted.heads
+        XCTAssertEqual(heads, ["abc123"])
+        XCTAssertLessThan(elapsed, .seconds(10), "the on-demand post waited for the batch debounce")
+    }
+
     func testRefusesAServerReadingAnotherConfig() async throws {
         try startServer()
         let other = dir.appendingPathComponent("other.yaml")
@@ -149,6 +165,8 @@ final class ClientReviewTests: XCTestCase {
         XCTAssertEqual(adoptedBy, 4242)
         XCTAssertEqual(connected.hello.exitsWith, 4242)
         XCTAssertTrue(runtime.ownsAutomation)
+        XCTAssertEqual(runtime.queue.batchDebounce, ReviewQueueWorker.defaultBatchDebounce,
+                       "an adopted server reviews the inbox again, so it batches again")
         XCTAssertNil(server.idleExitSeconds)
         let hello = try await ServerConnection.connect(socketURL: socketURL, client: "y")
         defer { hello.client.close() }

@@ -466,7 +466,7 @@ final class ReviewQueueWorker {
     private(set) var flaggedDenials: [String: StagedAutoReview] = [:]
 
     /// True when a batch undo banner is currently counting down (visible
-    /// in `PopoverView`). Set by `scheduleBatchIfSettled()`, cleared on
+    /// in `PopoverView`). Set by `scheduleBatch()`, cleared on
     /// undo / fire.
     private(set) var batchUndoActive: Bool = false
 
@@ -476,6 +476,19 @@ final class ReviewQueueWorker {
 
     /// How long the user has to undo the staged batch. 30 s per PLAN.
     var undoWindow: TimeInterval = 30
+
+    /// Quiet period after the last staged post before the batch fires, so
+    /// reviews finishing close together still go out as one batch.
+    var batchDebounce: TimeInterval = ReviewQueueWorker.defaultBatchDebounce
+    static let defaultBatchDebounce: TimeInterval = 60
+
+    /// Longest a staged post waits for the batch to go quiet, counted from
+    /// the first post staged into it, so a steady stream of reviews can't
+    /// hold the batch forever.
+    var batchMaxWait: TimeInterval = 300
+
+    /// When the first post of the current batch was staged.
+    private var batchStartedAt: Date?
 
     /// Closure that posts a staged auto-review. Injected so tests don't
     /// shell out. Only used by the fallback path when `enqueueAutoReview`
@@ -729,6 +742,10 @@ final class ReviewQueueWorker {
             }
             // SHA mismatch or previously failed → fall through to re-queue.
         }
+        // A post still waiting in the batch is a verdict from the run this
+        // one replaces. The batch no longer waits for running reviews, so
+        // left in place it would post while this run reviews newer code.
+        dropStagedAutoReview(for: pr.nodeId)
         // If we already had a completed review for an earlier SHA, fold
         // it into the new entry's `priorReviews` chain. The chain
         // accumulates across multiple head-moves the user never posted,
@@ -1656,13 +1673,8 @@ final class ReviewQueueWorker {
         // this PR — including a still-counting-down staged post from an
         // older SHA, which would otherwise fire against a review nobody
         // holds anymore.
-        pendingAutoActions[pr.nodeId] = nil
+        dropStagedAutoReview(for: pr.nodeId)
         flaggedDenials[pr.nodeId] = nil
-        // Removing the last entry mid-countdown would otherwise leave the
-        // banner ticking down to a batch with nothing in it.
-        if batchUndoActive && pendingAutoActions.isEmpty {
-            cancelAutoReviewBatch()
-        }
 
         switch plan {
         case .needs(let facts):
@@ -1676,25 +1688,39 @@ final class ReviewQueueWorker {
             pendingAutoActions[pr.nodeId] = staged
             let action = staged.source == .sharedFindings ? "share" : staged.action.map { "\($0)" } ?? "none"
             PRBarLog.triage.notice("auto-review staged pr=\(pr.nameWithOwner, privacy: .public)#\(pr.number, privacy: .public) action=\(action, privacy: .public) comments=\(staged.comments.count, privacy: .public)")
-            scheduleBatchIfSettled()
+            scheduleBatch()
         }
     }
 
-    /// Start the undo-window timer iff (a) we have staged posts and
-    /// (b) no review is still in-flight. The "wait until everything is
-    /// settled" rule deliberately collapses many notifications into one.
-    private func scheduleBatchIfSettled() {
-        guard !batchUndoActive else { return }
+    private func dropStagedAutoReview(for nodeId: String) {
+        pendingAutoActions[nodeId] = nil
+        // Removing the last entry mid-countdown would otherwise leave the
+        // banner ticking down to a batch with nothing in it.
+        if batchUndoActive && pendingAutoActions.isEmpty {
+            cancelAutoReviewBatch()
+        }
+    }
+
+    /// (Re)arm the batch timer after a post is staged: the batch fires once
+    /// no new post has been staged for `batchDebounce`, or `batchMaxWait`
+    /// after its first post, whichever comes first. Each post still gets
+    /// the full `undoWindow`. Reviews still running don't hold the batch:
+    /// one whose verdict posts nothing would never re-arm the timer.
+    private func scheduleBatch() {
         guard !pendingAutoActions.isEmpty else { return }
-        let anyInFlight = reviews.values.contains { $0.status.isInFlight }
-        guard !anyInFlight else { return }
+        let now = Date()
+        let startedAt = batchStartedAt ?? now
+        batchStartedAt = startedAt
+        let quiet = now.addingTimeInterval(max(batchDebounce, undoWindow))
+        let cap = startedAt.addingTimeInterval(batchMaxWait)
+        let deadline = max(min(quiet, cap), now.addingTimeInterval(undoWindow))
 
         batchUndoActive = true
-        batchUndoDeadline = Date().addingTimeInterval(undoWindow)
-        let window = undoWindow
+        batchUndoDeadline = deadline
         batchTimer?.cancel()
         batchTimer = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(window))
+            try? await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow)))
+            guard !Task.isCancelled else { return }
             await MainActor.run { self?.fireBatch() }
         }
     }
@@ -1706,6 +1732,7 @@ final class ReviewQueueWorker {
         pendingAutoActions.removeAll()
         batchUndoActive = false
         batchUndoDeadline = nil
+        batchStartedAt = nil
     }
 
     /// User-pressed "Post now" — fire immediately instead of waiting.
@@ -1729,6 +1756,7 @@ final class ReviewQueueWorker {
         pendingAutoActions.removeAll()
         batchUndoActive = false
         batchUndoDeadline = nil
+        batchStartedAt = nil
         for entry in toPost {
             guard let action = entry.action else { continue }
             // Production: route through the shared ActionQueue so the post
