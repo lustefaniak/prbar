@@ -479,7 +479,8 @@ final class ReviewQueueWorker {
 
     /// Quiet period after the last staged post before the batch fires, so
     /// reviews finishing close together still go out as one batch.
-    var batchDebounce: TimeInterval = 60
+    var batchDebounce: TimeInterval = ReviewQueueWorker.defaultBatchDebounce
+    static let defaultBatchDebounce: TimeInterval = 60
 
     /// Longest a staged post waits for the batch to go quiet, counted from
     /// the first post staged into it, so a steady stream of reviews can't

@@ -724,7 +724,7 @@ final class APIServer {
                 guard let params else { throw Self.missingParams }
                 self.exitsWith = params.exitWith
                 self.idleExitSeconds = nil
-                self.runtime.ownsAutomation = true
+                self.runtime.adoptAutomation()
                 onAdopt(params.exitWith)
                 // Picks up the review requests it left alone until now.
                 self.runtime.poller.pollNow()

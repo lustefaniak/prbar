@@ -115,7 +115,7 @@ enum ServeCommand {
         runtime.queue.undoWindow = 0
         // A one-off review must not turn into a reviewer of the whole inbox
         // for as long as the server waits to exit.
-        if options.idleExitSeconds != nil { runtime.ownsAutomation = false }
+        if options.idleExitSeconds != nil { runtime.serveOnDemand() }
         if let cap = options.dailyCapUsd {
             runtime.queue.dailyCostCapEnabled = cap > 0
             if cap > 0 { runtime.queue.dailyCostCap = cap }
