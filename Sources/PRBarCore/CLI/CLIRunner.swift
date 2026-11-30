@@ -72,9 +72,10 @@ struct Runner {
         worker.reviewThreadFetcher = reviewThreadFetcher
         worker.lazyFactFetcher = lazyFactFetcher
         worker.repoRulesFetcher = repoRulesFetcher
-        // No human is watching a banner, so the staged batch fires as soon
-        // as the run settles.
+        // No human is watching a banner and no other review will join the
+        // batch, so the staged batch fires as soon as the run settles.
         worker.undoWindow = 0
+        worker.batchDebounce = 0
         worker.actionLog = posts
 
         // Own the post rather than letting `fireBatch` fall through to its
