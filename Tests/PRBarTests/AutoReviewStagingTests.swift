@@ -451,6 +451,30 @@ final class AutoReviewStagingTests: XCTestCase {
         XCTAssertFalse(worker.batchUndoActive)
     }
 
+    /// A push while a post waits in the batch starts a review of the new
+    /// commit. The staged post is a verdict on the old one and must not go
+    /// out while the new review runs, or it approves code nobody reviewed.
+    func testANewCommitDropsThePostStagedForTheOldOne() async throws {
+        let worker = makeWorker(
+            provider: StubProvider(verdict: .approve, summary: "fine", cost: 0.01),
+            config: config(approve: enabledApprove())
+        )
+        worker.undoWindow = 0
+        worker.batchDebounce = 60
+        var posted: [String] = []
+        worker.enqueueAutoReview = { pr, _, _, _, _, _, _ in posted.append(pr.headSha) }
+
+        worker.enqueue(makePR())
+        try await waitForStaged(worker)
+        worker.provider = HangingProvider(hangingOn: "PR_1")
+        worker.enqueue(makePR(headSha: "def456"))
+        XCTAssertEqual(worker.reviews["PR_1"]?.status.isInFlight, true)
+
+        worker.fireAutoReviewBatchNow()
+        XCTAssertEqual(posted, [], "posted the old commit's verdict while the new commit was under review")
+        XCTAssertNil(worker.pendingAutoActions["PR_1"])
+    }
+
     /// Each staged post pushes the batch back by the debounce, so posts
     /// staged close together leave as one batch.
     func testStagingAnotherPostRestartsTheDebounce() async throws {
@@ -542,12 +566,12 @@ final class AutoReviewStagingTests: XCTestCase {
         return w
     }
 
-    private func makePR(nodeId: String = "PR_1", number: Int = 1) -> InboxPR {
+    private func makePR(nodeId: String = "PR_1", number: Int = 1, headSha: String = "abc123") -> InboxPR {
         InboxPR(
             nodeId: nodeId, owner: "o", repo: "r", number: number,
             title: "t", body: "", url: URL(string: "https://github.com/o/r/pull/\(number)")!,
             author: "a", headRef: "h", baseRef: "main",
-            headSha: "abc123", isDraft: false,
+            headSha: headSha, isDraft: false,
             role: .reviewRequested,
             mergeable: "MERGEABLE", mergeStateStatus: "BLOCKED", reviewDecision: nil,
             checkRollupState: "EMPTY",
