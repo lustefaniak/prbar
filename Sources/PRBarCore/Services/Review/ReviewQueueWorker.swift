@@ -742,6 +742,10 @@ final class ReviewQueueWorker {
             }
             // SHA mismatch or previously failed → fall through to re-queue.
         }
+        // A post still waiting in the batch is a verdict from the run this
+        // one replaces. The batch no longer waits for running reviews, so
+        // left in place it would post while this run reviews newer code.
+        dropStagedAutoReview(for: pr.nodeId)
         // If we already had a completed review for an earlier SHA, fold
         // it into the new entry's `priorReviews` chain. The chain
         // accumulates across multiple head-moves the user never posted,
@@ -1669,13 +1673,8 @@ final class ReviewQueueWorker {
         // this PR — including a still-counting-down staged post from an
         // older SHA, which would otherwise fire against a review nobody
         // holds anymore.
-        pendingAutoActions[pr.nodeId] = nil
+        dropStagedAutoReview(for: pr.nodeId)
         flaggedDenials[pr.nodeId] = nil
-        // Removing the last entry mid-countdown would otherwise leave the
-        // banner ticking down to a batch with nothing in it.
-        if batchUndoActive && pendingAutoActions.isEmpty {
-            cancelAutoReviewBatch()
-        }
 
         switch plan {
         case .needs(let facts):
@@ -1690,6 +1689,15 @@ final class ReviewQueueWorker {
             let action = staged.source == .sharedFindings ? "share" : staged.action.map { "\($0)" } ?? "none"
             PRBarLog.triage.notice("auto-review staged pr=\(pr.nameWithOwner, privacy: .public)#\(pr.number, privacy: .public) action=\(action, privacy: .public) comments=\(staged.comments.count, privacy: .public)")
             scheduleBatch()
+        }
+    }
+
+    private func dropStagedAutoReview(for nodeId: String) {
+        pendingAutoActions[nodeId] = nil
+        // Removing the last entry mid-countdown would otherwise leave the
+        // banner ticking down to a batch with nothing in it.
+        if batchUndoActive && pendingAutoActions.isEmpty {
+            cancelAutoReviewBatch()
         }
     }
 
